@@ -1,0 +1,635 @@
+#!/bin/bash
+umask 077
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+source_file=${BASH_SOURCE[0]}
+while [ -L "$source_file" ]; do
+  folder=$(cd -P "$(dirname "$source_file")" && pwd)
+  source_file=$(readlink "$source_file")
+  case "$source_file" in /*) ;; *) source_file=$folder/$source_file ;; esac
+done
+ROOT=$(cd -P "$(dirname "$source_file")/.." && pwd)
+SELF=$ROOT/bin/rex-house
+STATE=${REX_HOUSE_HOME:-$HOME/.config/rex-house}
+SUFFIX=rex-house
+SHELL_BLOCK=com.superlogical.terminal.shell
+MAC_REX="/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+
+usage() {
+  cat <<'HELP'
+rex-house opens each Rex session in its own house on house.dev.
+
+  rex-house new [name]          start a house and open a Rex session in it
+      --environment NAME          set it up from this House environment
+      --size SIZE                 small, default, large or xlarge
+      --from SNAPSHOT             start from a saved snapshot
+      --idle MINUTES              stop after this long with nothing happening
+      --run COMMAND               run this in the first tab, like claude or codex
+  rex-house open <name>         open a session, waking its house first. Takes any
+                                house of yours too: rex-house open 247-maple-st
+  rex-house list                your sessions and whether each house is running
+  rex-house stop <name>         stop the house now and keep its disk
+  rex-house delete <name> --yes delete the house and its disk for good
+  rex-house doctor              check that everything is here and signed in
+
+new, open and list take --json.
+Settings: ~/.config/rex-house/config, as KEY=value lines.
+HELP
+}
+
+mkdir -p "$STATE/sessions"
+if [ -f "$STATE/config" ]; then
+  while IFS='=' read -r key value; do
+    case "$key" in
+      HOUSE | REX | ENVIRONMENT | SIZE | FROM | IDLE_MINUTES | RUN | MARK | TABS)
+        name=REX_HOUSE_$key
+        [ -n "${!name+set}" ] || export "$name=$value"
+        ;;
+    esac
+  done <"$STATE/config"
+fi
+HOUSE=${REX_HOUSE_HOUSE:-house}
+REX=${REX_HOUSE_REX:-rex}
+command -v "$REX" >/dev/null 2>&1 || [ ! -x "$MAC_REX" ] || REX=$MAC_REX
+ENVIRONMENT=${REX_HOUSE_ENVIRONMENT:-}
+SIZE=${REX_HOUSE_SIZE:-}
+FROM=${REX_HOUSE_FROM:-}
+IDLE_MINUTES=${REX_HOUSE_IDLE_MINUTES:-15}
+RUN=${REX_HOUSE_RUN:-}
+MARK=${REX_HOUSE_MARK-⌂}
+TABS=${REX_HOUSE_TABS:-auto}
+JSON=""
+
+say() { echo "rex-house: $*" >&2; }
+die() {
+  say "$*"
+  exit 1
+}
+need() {
+  local c
+  for c in "$@"; do command -v "$c" >/dev/null 2>&1 || die "the $c command is missing. Run: rex-house doctor"; done
+}
+valid_name() { printf '%s' "$1" | grep -Eq '^[a-z0-9][a-z0-9-]{0,40}$'; }
+file_of() { echo "$STATE/sessions/$1.json"; }
+field() { jq -r --arg k "$2" '.[$k] // empty' "$(file_of "$1")" 2>/dev/null; }
+known() { [ -f "$(file_of "$1")" ]; }
+label_of() { printf '%s' "${MARK:+$MARK }$1"; }
+
+save() {
+  local name=$1 file have
+  shift
+  file=$(file_of "$name")
+  have=$(cat "$file" 2>/dev/null)
+  [ -n "$have" ] || have='{}'
+  printf '%s' "$have" | jq --arg name "$name" "$@" '. + {name: $name} + $ARGS.named' >"$file.new" && mv "$file.new" "$file"
+}
+
+why() {
+  local text
+  text=$(jq -r 'select(type == "object") | (.error.message // .error // empty) | strings' "$1" 2>/dev/null | head -1)
+  [ -n "$text" ] || text=$(grep -v '^[[:space:]]*$' "$1" 2>/dev/null | tail -1 | sed -e 's/^house: //' -e 's/^✗ *//')
+  printf '%s' "${text:-house gave no reason}"
+}
+
+house_info() { "$HOUSE" info "$1" --json 2>/dev/null; }
+house_state() { house_info "$1" | jq -r '(.house // .).state // empty' 2>/dev/null; }
+
+detached() { exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' "$@"; }
+
+prepare() {
+  local name=$1 id=$2 out key socket
+  out=$(cd "$ROOT/house" && COPYFILE_DISABLE=1 tar -cf - setup.sh gate.py terminal.py -C "$STATE" id_ed25519.pub | gzip |
+    "$HOUSE" exec "$id" --private -- bash -c 'd=$HOME/.config/rex-house; mkdir -p "$d" && tar -xzf - -C "$d" && exec bash "$d/setup.sh"' 2>"$STATE/prepare.log")
+  key=$(printf '%s\n' "$out" | sed -n 's/^key //p')
+  socket=$(printf '%s\n' "$out" | sed -n 's/^socket //p')
+  if [ -z "$key" ] || [ -z "$socket" ]; then
+    say "$id could not be set up: $(printf '%s\n' "$out" | sed -n 's/^failed //p' | head -1)$(why "$STATE/prepare.log")"
+    return 1
+  fi
+  touch "$STATE/known_hosts"
+  { grep -v "^$name\.$SUFFIX " "$STATE/known_hosts"; echo "$name.$SUFFIX $key"; } >"$STATE/known_hosts.new"
+  mv "$STATE/known_hosts.new" "$STATE/known_hosts"
+  save "$name" --arg house "$id" --arg socket "$socket"
+}
+
+ensure_key() {
+  [ -f "$STATE/id_ed25519" ] || ssh-keygen -q -t ed25519 -N "" -C rex-house -f "$STATE/id_ed25519" || die "could not make an SSH key"
+}
+
+rex_call() { "$REX" api call "$1" "$2" 2>&1; }
+
+has_rex() { command -v "$REX" >/dev/null 2>&1 && "$REX" api call session.list '{}' >/dev/null 2>&1; }
+
+remote_tabs() {
+  [ "$TABS" = local ] && return 1
+  "$REX" window new --help 2>/dev/null | grep -q -- '--host' &&
+    "$REX" api describe session.new_block 2>/dev/null | grep -q '"host"'
+}
+
+host_id() {
+  local name=$1 address id
+  address=ssh://$name.$SUFFIX$(field "$name" socket)
+  id=$(rex_call hosts.list '{}' | jq -r --arg l "$name" --arg e "$address" '[.hosts[]? | select(.label == $l and (.endpoints | index($e))) | .id][0] // empty' 2>/dev/null)
+  if [ -z "$id" ]; then
+    forget_host "$name"
+    id=$(rex_call hosts.put "$(jq -cn --arg l "$name" --arg e "$address" '{host: {label: $l, endpoints: [$e], icon: "house"}}')" | jq -r '.host.id // empty' 2>/dev/null)
+  fi
+  printf '%s' "$id"
+}
+
+forget_host() {
+  local id
+  for id in $(rex_call hosts.list '{}' | jq -r --arg l "$1" --arg s "ssh://$1.$SUFFIX" '.hosts[]? | select(.label == $l and any(.endpoints[]; startswith($s))) | .id' 2>/dev/null); do
+    rex_call hosts.remove "$(jq -cn --arg i "$id" '{id: $i}')" >/dev/null
+  done
+}
+
+tab_layout() {
+  local name=$1 host=$2 run=$3 size=$4
+  if [ -n "$host" ]; then
+    jq -cn --arg f "$SHELL_BLOCK" --arg h "$host" --arg r "$run" --arg z "$size" '
+      ($z | split(" ") | map(tonumber)) as $z
+      | ((if ($z | length) == 2 and $z[0] > 0 then {size: {rows: $z[0], columns: $z[1]}} else {} end)
+        + (if $r == "" then {} else {shell: "none", command: ["/bin/bash", "-lc", ($r + "; exec bash -l")]} end)) as $o
+      | {block: ({flavor: $f, host: $h} + (if $o == {} then {} else {options: $o} end))}'
+  else
+    jq -cn --arg f "$SHELL_BLOCK" --arg self "$SELF" --arg home "$STATE" --arg n "$name" --arg r "$run" \
+      '{block: {flavor: $f, label: $n, options: {shell: "none", command: (["/usr/bin/env", "REX_HOUSE_HOME=" + $home, $self, "shell", $n] + (if $r == "" then [] else ["--run", $r] end))}}}'
+  fi
+}
+
+session_alive() {
+  [ -n "$1" ] && rex_call session.list '{}' | jq -e --arg s "$1" 'any(.sessions[]?; .session_id == $s)' >/dev/null 2>&1
+}
+
+session_tabs() {
+  rex_call session.list_blocks "$(jq -cn --arg s "$1" '{session_id: $s}')" | jq '.blocks | length' 2>/dev/null
+}
+
+open_tab() {
+  local name=$1 run=$2 session=$3 host="" size layout answer tries=0
+  if remote_tabs; then
+    host=$(host_id "$name")
+    [ -n "$host" ] || say "Rex did not take the house as a host, so its tab runs over plain ssh"
+  fi
+  size=$({ stty size </dev/tty; } 2>/dev/null) && save "$name" --arg size "$size"
+  layout=$(tab_layout "$name" "$host" "$run" "$(field "$name" size)")
+  while :; do
+    if [ -n "$session" ]; then
+      answer=$(rex_call session.new_window "$(jq -cn --arg s "$session" --argjson l "$layout" '{session_id: $s, focus: true, layout: $l}')")
+      printf '%s' "$answer" | jq -e .window_id >/dev/null 2>&1 && break
+    else
+      answer=$(rex_call session.create "$(jq -cn --arg n "$(label_of "$name")" --argjson l "$layout" '{label: $n, initial_windows: [{layout: $l}]}')")
+      session=$(printf '%s' "$answer" | jq -r '.session_id // empty' 2>/dev/null)
+      [ -n "$session" ] && break
+    fi
+    tries=$((tries + 1))
+    case "$answer" in
+      *reached*)
+        [ "$tries" -lt 40 ] && sleep 0.3 && continue
+        [ -z "$host" ] || { host=""; layout=$(tab_layout "$name" "" "$run" ""); continue; }
+        ;;
+    esac
+    say "Rex did not open the tab: $(printf '%s' "$answer" | tail -1)"
+    return 1
+  done
+  save "$name" --arg session "$session" --arg host "$host"
+  start_tabs
+}
+
+show_session() {
+  local name=$1 run=$2 session
+  session=$(field "$name" session)
+  if session_alive "$session"; then
+    [ "$(session_tabs "$session")" != 0 ] && { start_tabs; return 0; }
+  else
+    session=""
+  fi
+  open_tab "$name" "$run" "$session"
+}
+
+start_tabs() {
+  (detached "$SELF" tabs </dev/null >>"$STATE/tabs.log" 2>&1) &
+}
+
+BUILDING="" WORK=""
+
+cmd_guard() {
+  local name=$1 work=$2 builder=$3 id pid
+  trap '' HUP INT TERM
+  while kill -0 "$builder" 2>/dev/null; do sleep 0.3; done
+  if [ ! -f "$work/built" ]; then
+    pid=$(cat "$work/pid" 2>/dev/null)
+    while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; do sleep 0.5; done
+    id=$(jq -r '(.house // .).id // empty' "$work/start.json" 2>/dev/null)
+    [ -z "$id" ] || "$HOUSE" delete "$id" --yes >"$STATE/guard.log" 2>&1
+    forget "$name"
+    rm -rf "$STATE/sessions/$name.lock"
+  fi
+  rm -rf "$work"
+}
+
+forget() {
+  if has_rex; then
+    session_alive "$(field "$1" session)" && "$REX" kill "$(field "$1" session)" >/dev/null 2>&1
+    forget_host "$1"
+  fi
+  rm -f "$(file_of "$1")" "$STATE/sessions/$1.resting"
+  [ ! -f "$STATE/known_hosts" ] || { grep -v "^$1\.$SUFFIX " "$STATE/known_hosts" >"$STATE/known_hosts.new"; mv "$STATE/known_hosts.new" "$STATE/known_hosts"; }
+}
+
+random_address() {
+  local names=(maple cedar birch willow hazel aspen juniper laurel poplar rowan linden alder)
+  echo "$((RANDOM % 8999 + 1000))-${names[$((RANDOM % ${#names[@]}))]}-st"
+}
+
+build() {
+  local name=$1 address=$2 pid id me lock=$STATE/sessions/$1.lock
+  local args=(start --json --idle "${IDLE_MINUTES}m")
+  pid=$(cat "$lock/pid" 2>/dev/null)
+  [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null || rm -rf "$lock"
+  mkdir "$lock" 2>/dev/null || die "$name is being made right now"
+  WORK=$(mktemp -d "${TMPDIR:-/tmp}/rex-house.XXXXXX")
+  BUILDING=$name
+  me=$(exec sh -c 'echo $PPID')
+  (detached "$SELF" guard "$name" "$WORK" "$me" </dev/null >/dev/null 2>&1) &
+  echo $! >"$lock/pid"
+  trap 'exit 130' HUP INT TERM
+  [ -z "$address" ] || args+=(--address "$address")
+  [ -z "$ENVIRONMENT" ] || args+=(--environment "$ENVIRONMENT")
+  [ -z "$SIZE" ] || args+=(--size "$SIZE")
+  [ -z "$FROM" ] || args+=(--from "$FROM")
+  (detached "$HOUSE" "${args[@]}" </dev/null >"$WORK/start.json" 2>"$WORK/start.log") &
+  pid=$!
+  echo "$pid" >"$WORK/pid"
+  wait "$pid" || { cat "$WORK/start.json" >>"$WORK/start.log"; die "the house did not start: $(why "$WORK/start.log")"; }
+  id=$(jq -r '(.house // .).id // empty' "$WORK/start.json")
+  [ -n "$id" ] || die "the house did not start: $(why "$WORK/start.json")"
+  step "$id is ready"
+  save "$name" --arg house "$id" --arg idle "$IDLE_MINUTES" --arg made yes --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  prepare "$name" "$id" || exit 1
+  step "Rex is running in it"
+}
+
+finish_build() {
+  touch "$WORK/built"
+  rm -rf "$STATE/sessions/$BUILDING.lock"
+}
+
+step() { if [ -n "$IN_TAB" ]; then printf '  \033[32m✓\033[0m %s\n' "$*"; else say "$*"; fi; }
+IN_TAB=""
+
+new_options() {
+  NAME="" WANT_TAB="" PASS=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) JSON=1 ;;
+      --in-tab) WANT_TAB=1 ;;
+      --environment | --size | --from | --idle | --run)
+        [ $# -ge 2 ] || die "$1 needs a value"
+        case "$1" in
+          --environment) ENVIRONMENT=$2 ;;
+          --size) SIZE=$2 ;;
+          --from) FROM=$2 ;;
+          --idle) IDLE_MINUTES=$2 ;;
+          --run) RUN=$2 ;;
+        esac
+        PASS+=("$1" "$2")
+        shift
+        ;;
+      -*) die "unknown option $1" ;;
+      *) [ -z "$NAME" ] || die "one name at a time"; NAME=$1 ;;
+    esac
+    shift
+  done
+}
+
+cmd_new() {
+  local address=""
+  new_options "$@"
+  need jq ssh ssh-keygen perl tar gzip
+  command -v "$HOUSE" >/dev/null 2>&1 || die "the house command is missing. Install it: curl -fsSL https://house.dev/install | sh"
+  [ -n "$NAME" ] || { address=$(random_address); NAME=$address; }
+  valid_name "$NAME" || die "a name is lowercase letters, digits and dashes, 41 characters at most"
+  printf '%s' "$IDLE_MINUTES" | grep -Eq '^[0-9]{1,4}$' && [ "$IDLE_MINUTES" -ge 5 ] && [ "$IDLE_MINUTES" -le 1440 ] || die "--idle takes 5 to 1440 minutes"
+  known "$NAME" && die "there is a session named $NAME already. Open it: rex-house open $NAME"
+  ensure_key
+  if [ -n "$WANT_TAB" ]; then
+    new_in_tab "$NAME" "$address"
+    return
+  fi
+  build "$NAME" "$address"
+  if has_rex; then open_tab "$NAME" "$RUN" "" && step "its tab is open"; fi
+  finish_build
+  report "$NAME" "is ready"
+}
+
+report() {
+  if [ -n "$JSON" ]; then
+    jq -c '{name, house, session_id: .session, host: (.name + ".'"$SUFFIX"'")} | with_entries(select(.value != null))' "$(file_of "$1")"
+  else
+    echo "$1 $2 ($(field "$1" house)). From a shell: ssh $1.$SUFFIX"
+  fi
+}
+
+new_in_tab() {
+  local name=$1 address=$2 session layout answer
+  session=$(rex_call session.create "$(jq -cn --arg n "$(label_of "$name")" '{label: $n}')" | jq -r '.session_id // empty' 2>/dev/null)
+  [ -n "$session" ] || die "Rex did not make a session"
+  layout=$(jq -cn --arg f "$SHELL_BLOCK" --arg l "Building $name" '{block: {flavor: $f, label: $l, options: {shell: "none", command: $ARGS.positional}}}' \
+    --args -- /usr/bin/env "REX_HOUSE_HOME=$STATE" "REX_HOUSE_HOUSE=$HOUSE" "$SELF" build "$name" "$address" "$session" ${PASS[@]+"${PASS[@]}"})
+  answer=$(rex_call session.new_window "$(jq -cn --arg s "$session" --argjson l "$layout" '{session_id: $s, focus: true, layout: $l}')")
+  printf '%s' "$answer" | jq -e .window_id >/dev/null 2>&1 || {
+    "$REX" kill "$session" >/dev/null 2>&1
+    die "Rex did not open the tab: $(printf '%s' "$answer" | tail -1)"
+  }
+  if [ -n "$JSON" ]; then jq -cn --arg n "$name" --arg s "$session" '{name: $n, session_id: $s, building: true}'
+  else echo "$name is being built in its Rex session"; fi
+}
+
+cmd_build() {
+  local name=$1 address=$2 session=$3
+  shift 3
+  new_options "$@"
+  IN_TAB=yes
+  printf '\033]0;Building %s\007\033[H\033[2J\n  \033[38;2;255;41;158m⌂\033[0m Building %s on house.dev\n    Ctrl-C stops it and leaves nothing behind.\n\n' "$name" "$name"
+  (
+    build "$name" "$address"
+    if remote_tabs; then
+      open_tab "$name" "$RUN" "$session" || exit 1
+    else
+      save "$name" --arg session "$session" --arg host ""
+      start_tabs
+    fi
+    finish_build
+  ) 2> >(sed 's/^rex-house: /  /' >&2)
+  if ! known "$name" || [ -d "$STATE/sessions/$name.lock" ]; then
+    printf '\n  Removing what was made…'
+    while [ -d "$STATE/sessions/$name.lock" ]; do sleep 0.3; done
+    printf '\r\033[K  %s was not made, and nothing is left behind.\n  Press Enter to close this session.' "$name"
+    read -r -t 600 _
+    "$REX" kill "$session" >/dev/null 2>&1
+    exit 1
+  fi
+  remote_tabs && exit 0
+  [ -z "${REX_BLOCK:-}" ] || rex_call session.set_block_label "$(jq -cn --arg s "$session" --arg b "$REX_BLOCK" --arg l "$name" '{session_id: $s, block_id: $b, label: $l}')" >/dev/null
+  printf '\033[H\033[2J'
+  exec "$SELF" shell "$name" ${RUN:+--run "$RUN"}
+}
+
+wake() {
+  local name=$1 id state tries=0 log=$STATE/wake.log
+  id=$(field "$name" house)
+  while :; do
+    state=$(house_state "$id")
+    case "$state" in
+      ready)
+        if [ -f "$STATE/sessions/$name.resting" ]; then
+          "$HOUSE" extend "$id" --idle "$(field "$name" idle)m" --json >"$log" 2>&1 || say "the idle time of $id was not set back: $(why "$log")"
+        fi
+        break
+        ;;
+      stopped)
+        say "waking $id"
+        if [ -n "$(field "$name" idle)" ]; then
+          "$HOUSE" resume "$id" --idle "$(field "$name" idle)m" --json >"$log" 2>&1
+        else
+          "$HOUSE" resume "$id" --json >"$log" 2>&1
+        fi || die "$id did not wake: $(why "$log")"
+        break
+        ;;
+      "")
+        "$HOUSE" info "$id" --json >"$log" 2>&1
+        die "$id cannot be opened: $(why "$log")"
+        ;;
+      error) die "$id is in the error state. See: house info $id" ;;
+      *)
+        tries=$((tries + 1))
+        [ "$tries" -lt 60 ] || die "$id is still $state. Try again in a moment"
+        sleep 1
+        ;;
+    esac
+  done
+  rm -f "$STATE/sessions/$name.resting"
+}
+
+adopt() {
+  local name=$1 id=$2 info seconds
+  info=$(house_info "$id") || return 1
+  seconds=$(printf '%s' "$info" | jq -r '(.house // .).idle_stop_seconds // 0')
+  save "$name" --arg house "$id" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  [ "$seconds" = 0 ] || save "$name" --arg idle "$((seconds / 60))"
+}
+
+cmd_open() {
+  local name="" tab=yes
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) JSON=1 ;;
+      --no-tab) tab="" ;;
+      -*) die "unknown option $1" ;;
+      *) name=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$name" ] || die "which one? rex-house open <name>"
+  need jq ssh ssh-keygen perl tar gzip
+  valid_name "$name" || die "no session or house named $name"
+  ensure_key
+  if ! known "$name"; then
+    adopt "$name" "$name" || die "no session named $name, and no house at that address"
+  fi
+  wake "$name"
+  prepare "$name" "$(field "$name" house)" || exit 1
+  if [ -n "$tab" ] && has_rex; then show_session "$name" "" || exit 1; fi
+  report "$name" "is open"
+}
+
+cmd_list() {
+  local houses all name file
+  [ "${1:-}" = --json ] && JSON=1
+  houses=$("$HOUSE" list --all --json 2>"$STATE/list.log") || die "your houses could not be listed: $(why "$STATE/list.log")"
+  all=$(for file in "$STATE"/sessions/*.json; do [ -f "$file" ] && cat "$file"; done | jq -s --argjson h "$houses" '
+    ($h.houses // $h) as $h
+    | map(. as $s | ([$h[] | select(.id == $s.house)][0]) as $x
+      | {name, house, state: ($x.state // "gone"), size: $x.size, session_id: .session, created})
+    | sort_by(.created) | reverse')
+  if [ -n "$JSON" ]; then
+    printf '%s\n' "$all" | jq -c --argjson h "$houses" '
+      {sessions: ., houses: [($h.houses // $h)[] | select(.access != "view") | {id, state, size, purpose}]}'
+  elif [ "$all" = '[]' ]; then
+    echo "No sessions yet. Make one: rex-house new"
+  else
+    printf '%s\n' "$all" | jq -r '.[] | "\(.name)\t\(.house)\t\(.state)"' |
+      awk -F'\t' 'BEGIN { printf "%-28s %-24s %s\n", "SESSION", "HOUSE", "STATE" } { printf "%-28s %-24s %s\n", $1, $2, $3 }'
+  fi
+}
+
+must_know() {
+  [ -n "$1" ] || die "which one? See: rex-house list"
+  known "$1" || die "no session named $1. See: rex-house list"
+}
+
+cmd_stop() {
+  must_know "${1:-}"
+  date +%s >"$STATE/sessions/$1.resting"
+  "$HOUSE" stop "$(field "$1" house)" --json >"$STATE/stop.log" 2>&1 || {
+    rm -f "$STATE/sessions/$1.resting"
+    die "$(field "$1" house) did not stop: $(why "$STATE/stop.log")"
+  }
+  echo "$1 is asleep. Its disk is kept. Wake it: rex-house open $1"
+}
+
+cmd_delete() {
+  local name="" yes="" id
+  for arg in "$@"; do case "$arg" in --yes) yes=1 ;; *) name=$arg ;; esac; done
+  must_know "$name"
+  id=$(field "$name" house)
+  [ -n "$yes" ] || die "this deletes $id and every file in it. To go ahead: rex-house delete $name --yes"
+  if [ -n "$(house_state "$id")" ]; then
+    "$HOUSE" delete "$id" --yes >"$STATE/delete.log" 2>&1 || die "$id was not deleted: $(why "$STATE/delete.log")"
+  elif ! "$HOUSE" list --all --json >/dev/null 2>"$STATE/delete.log"; then
+    die "$id could not be looked up, so nothing was deleted: $(why "$STATE/delete.log")"
+  fi
+  forget "$name"
+  echo "$name and its house $id are deleted."
+}
+
+cmd_connect() {
+  local name=${1%".$SUFFIX"} id idle rc
+  known "$name" || die "no session named $name. See: rex-house list"
+  [ ! -f "$STATE/sessions/$name.resting" ] || die "$name is asleep. Wake it: rex-house open $name"
+  id=$(field "$name" house)
+  idle=$(field "$name" idle)
+  if [ -n "$idle" ]; then
+    idle=$(((idle - 5) * 60))
+    [ "$idle" -ge 60 ] || idle=60
+  fi
+  # shellcheck disable=SC2016
+  "$HOUSE" exec "$id" --private -- bash -c 'exec python3 -I "$HOME/.config/rex-house/gate.py" "$1"' gate "${idle:-0}" 2>"$STATE/connect.log"
+  rc=$?
+  if [ "$rc" = 75 ]; then
+    date +%s >"$STATE/sessions/$name.resting"
+    "$HOUSE" extend "$id" --idle 5m --json </dev/null >"$STATE/rest.log" 2>&1
+    [ -n "${REX_HOUSE_QUIET:-}" ] || say "nothing has happened in $name for a while, so its house may stop now"
+  elif [ "$rc" != 0 ] && [ -z "${REX_HOUSE_QUIET:-}" ]; then
+    say "the connection to $id ended: $(why "$STATE/connect.log")"
+  fi
+  exit "$rc"
+}
+
+wait_for_wake() {
+  local name=$1 began
+  while [ -f "$STATE/sessions/$name.resting" ]; do
+    began=$SECONDS
+    if read -r -t 2 _; then
+      "$SELF" open "$name" --no-tab >/dev/null || printf 'Press Enter to try again.'
+    elif [ "$SECONDS" = "$began" ]; then
+      exit 0
+    fi
+  done
+}
+
+cmd_shell() {
+  local name=$1 run="" rc quick=0 began state
+  must_know "$name"
+  [ "${2:-}" = --run ] && run=$3
+  while :; do
+    began=$(date +%s)
+    if [ ! -f "$STATE/sessions/$name.resting" ]; then
+      REX_HOUSE_QUIET=1 ssh -q -tt "$name.$SUFFIX" "exec python3 -I .config/rex-house/terminal.py $(printf '%q' "$run")"
+      rc=$?
+      [ "$rc" = 255 ] || exit "$rc"
+      run=""
+      known "$name" || { echo "$name was deleted."; exit 0; }
+    fi
+    state=$(house_state "$(field "$name" house)")
+    if [ -f "$STATE/sessions/$name.resting" ] || { [ -n "$state" ] && [ "$state" != ready ]; }; then
+      printf '\r\n\033[2m%s is asleep. Press Enter to wake it.\033[0m' "$name"
+      [ -f "$STATE/sessions/$name.resting" ] || date +%s >"$STATE/sessions/$name.resting"
+      wait_for_wake "$name"
+      continue
+    fi
+    [ $(($(date +%s) - began)) -gt 10 ] && quick=0
+    quick=$((quick + 1))
+    if [ "$quick" -gt 20 ]; then
+      printf '\r\n%s cannot be reached. Press Enter to try again.' "$name"
+      read -r _ || exit 1
+      quick=0
+    fi
+    printf '\r\n\033[2mThe connection to %s ended. Connecting again…\033[0m\r\n' "$name"
+    sleep 2
+  done
+}
+
+cmd_tabs() {
+  has_rex || exit 0
+  mkdir "$STATE/tabs.lock" 2>/dev/null || {
+    kill -0 "$(cat "$STATE/tabs.lock/pid" 2>/dev/null)" 2>/dev/null && exit 0
+    rm -rf "$STATE/tabs.lock"
+    mkdir "$STATE/tabs.lock" 2>/dev/null || exit 0
+  }
+  echo $$ >"$STATE/tabs.lock/pid"
+  trap 'rm -rf "$STATE/tabs.lock"' EXIT
+  trap 'exit 0' HUP INT TERM
+  "$REX" "do" --all "$ROOT/lua/tabs.lua" "self=$SELF" "home=$STATE"
+}
+
+cmd_place() {
+  local name=$1 size=${2:-} host=""
+  [ "${3:-}" != ssh ] || TABS=local
+  known "$name" || exit 1
+  [ -z "$size" ] || save "$name" --arg size "$size"
+  if [ ! -f "$STATE/sessions/$name.resting" ] && remote_tabs && [ "$(house_state "$(field "$name" house)")" = ready ]; then host=$(host_id "$name"); fi
+  tab_layout "$name" "$host" "" "$(field "$name" size)" | jq -c .block
+}
+
+cmd_sessions() {
+  local file
+  for file in "$STATE"/sessions/*.json; do [ -f "$file" ] && jq -r 'select(.session) | "\(.session) \(.name)"' "$file"; done
+}
+
+cmd_environments() {
+  "$HOUSE" env list --json 2>"$STATE/list.log" || die "your environments could not be listed: $(why "$STATE/list.log")"
+}
+
+cmd_doctor() {
+  local bad=0 c text
+  row() { printf '%-8s %s\n' "$1" "$2"; }
+  for c in jq ssh ssh-keygen perl tar gzip; do
+    if command -v "$c" >/dev/null 2>&1; then row ok "$c"; else row missing "$c"; bad=1; fi
+  done
+  if ! command -v "$HOUSE" >/dev/null 2>&1; then
+    row missing "house. Install it: curl -fsSL https://house.dev/install | sh"
+    bad=1
+  elif text=$("$HOUSE" status --json 2>/dev/null) && [ "$(printf '%s' "$text" | jq -r .signed_in)" = true ]; then
+    row ok "house, signed in as $(printf '%s' "$text" | jq -r '.email // .account.email // "you"')"
+  else
+    row problem "house is not signed in. Run: house login"
+    bad=1
+  fi
+  if ! command -v "$REX" >/dev/null 2>&1; then
+    row missing "rex. Get it: https://www.superlogical.com/rex/download"
+    bad=1
+  elif ! has_rex; then
+    row problem "the Rex server is not running. Open the Rex app, or run: rex server start"
+    bad=1
+  elif remote_tabs; then
+    row ok "rex, and its tabs run on the house's own Rex server"
+  else
+    row ok "rex. With Rex 1.1 or later, programs also keep running while this computer is off"
+  fi
+  if ssh -G "check.$SUFFIX" 2>/dev/null | grep -q "^proxycommand .*connect"; then row ok "ssh"; else
+    row problem "ssh does not know *.$SUFFIX. Run the installer again"
+    bad=1
+  fi
+  exit "$bad"
+}
+
+command=${1:-help}
+[ $# -eq 0 ] || shift
+case "$command" in
+  new | open | list | stop | delete | doctor | connect | shell | tabs | guard | build | place | sessions | environments) "cmd_$command" "$@" ;;
+  help | -h | --help) usage ;;
+  *) die "unknown command $command. See: rex-house help" ;;
+esac

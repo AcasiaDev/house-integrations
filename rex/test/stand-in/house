@@ -1,0 +1,34 @@
+#!/bin/bash
+echo "$*" >>"$FAKE/house.calls"
+state() { cat "$FAKE/state" 2>/dev/null; }
+refuse() {
+  jq -cn --arg m "$1" '{error: {code: "refused", message: $m}}' >&2
+  exit 1
+}
+case "$1" in
+  start)
+    [ ! -f "$FAKE/slow" ] || sleep 2
+    [ ! -f "$FAKE/no-start" ] || refuse "you have no hours left"
+    id=247-maple-st
+    while [ $# -gt 0 ]; do [ "$1" = --address ] && id=$2; shift; done
+    echo ready >"$FAKE/state"
+    echo "$id" >"$FAKE/id"
+    jq -cn --arg i "$id" '{id: $i, state: "ready"}'
+    ;;
+  info)
+    [ -n "$(state)" ] || refuse "no house at that address"
+    jq -cn --arg i "$2" --arg s "$(state)" '{id: $i, state: $s, idle_stop_seconds: 1800}'
+    ;;
+  resume) echo ready >"$FAKE/state"; echo '{}' ;;
+  stop) echo stopped >"$FAKE/state"; echo '{}' ;;
+  extend) echo '{}' ;;
+  delete) rm -f "$FAKE/state" ;;
+  list) jq -cn --arg i "$(cat "$FAKE/id" 2>/dev/null)" --arg s "$(state)" '{houses: (if $s == "" then [] else [{id: $i, state: $s, size: "small"}] end)}' ;;
+  exec)
+    cat >/dev/null
+    [ ! -f "$FAKE/no-setup" ] || { echo "failed Rex did not start in the house. "; exit 1; }
+    [ ! -f "$FAKE/idle" ] || exit 75
+    echo "key ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB"
+    echo "socket /run/user/1000/rex/server.sock"
+    ;;
+esac

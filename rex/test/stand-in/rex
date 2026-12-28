@@ -1,0 +1,18 @@
+#!/bin/bash
+echo "$*" >>"$FAKE/rex.calls"
+case "$1 $2" in
+  "window new") [ ! -f "$FAKE/remote-tabs" ] || echo "  -H, --host HOST" ;;
+  "api describe") [ ! -f "$FAKE/remote-tabs" ] || echo '{"host": "string"}' ;;
+  "api call")
+    case "$3" in
+      session.list) jq -cn --arg s "$(cat "$FAKE/session" 2>/dev/null)" '{sessions: (if $s == "" then [] else [{session_id: $s}] end)}' ;;
+      session.create) echo s1 >"$FAKE/session"; echo '{"session_id": "s1"}' ;;
+      session.new_window) echo '{"window_id": "w1", "block_ids": ["b1"]}' ;;
+      session.list_blocks) echo '{"blocks": [{"block_id": "b1"}]}' ;;
+      hosts.put) echo '{"host": {"id": "h1"}}' ;;
+      hosts.list) echo '{"hosts": []}' ;;
+      *) echo '{}' ;;
+    esac
+    ;;
+  kill*) rm -f "$FAKE/session" ;;
+esac
