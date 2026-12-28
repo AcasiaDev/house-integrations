@@ -30,3 +30,16 @@ printf 'Host work\n  User me\n' >"$tmp/used/.ssh/config"
 printf 'rex.bind("cmd+k", "clear")\n' >"$tmp/used/.config/rex/init.lua"
 try empty
 try used
+
+found() {
+  name=$1 home=$tmp/$1 folder=$2
+  mkdir -p "$home" "$folder" "$tmp/fake-$1" "$tmp/bin-$1"
+  cp "$here/test/stand-in/house" "$folder/house"
+  cp "$here/test/stand-in/rex" "$tmp/bin-$1/rex"
+  HOME=$home FAKE=$tmp/fake-$1 PATH="$folder:$tmp/bin-$1:$PATH" sh "$here/install.sh" >/dev/null 2>&1 || fail "$name: install"
+  env -i HOME="$home" FAKE="$tmp/fake-$1" PATH=/usr/bin:/bin "$home/.local/bin/rex-house" list >/dev/null || fail "$name: Rex cannot find house"
+  grep -q 'config reload' "$tmp/fake-$1/rex.calls" || fail "$name: Rex was not told to read its config again"
+  echo "ok $name"
+}
+found default-folder "$tmp/default-folder/.house/bin"
+found own-folder "$tmp/tools"

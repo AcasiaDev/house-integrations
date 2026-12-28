@@ -10,6 +10,12 @@ rex_folder=$(dirname "$rex_config")
 ssh_config=$HOME/.ssh/config
 ssh_line="Include $state/ssh_config"
 lua_line='require("rex_house").setup()'
+rex=$(command -v rex 2>/dev/null || true)
+[ -n "$rex" ] || rex="/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+
+reload() {
+  [ ! -x "$rex" ] || "$rex" --autostart=false config reload >/dev/null 2>&1 || true
+}
 
 without() {
   [ -f "$1" ] || return 0
@@ -28,6 +34,7 @@ if [ "${1:-}" = --uninstall ]; then
   without "$ssh_config" "$ssh_line"
   without "$rex_config" "$lua_line"
   rm -rf "$app" "$link" "$rex_folder/rex_house.lua" "$state/ssh_config"
+  reload
   echo "rex-house is removed. Your houses are still on house.dev, and your sessions are listed in $state/sessions."
   if [ -f "$rex_config" ] && grep -q rex_house "$rex_config"; then
     echo "Your own rex_house line is still in $rex_config. Remove it too."
@@ -70,7 +77,13 @@ if ! grep -q 'rex_house' "$rex_config"; then
   echo "$lua_line" >>"$rex_config"
 fi
 
+house=$(command -v house 2>/dev/null || true)
+case "$house" in
+  "" | "$HOME/.house/bin/house" | "$HOME/.local/bin/house" | "$HOME/bin/house" | /opt/homebrew/bin/house | /usr/local/bin/house | /usr/bin/house) ;;
+  /*) grep -qs '^HOUSE=' "$state/config" || echo "HOUSE=$house" >>"$state/config" ;;
+esac
+
 echo "rex-house is installed. In Rex, open the command palette and choose House: New Session."
 echo
 "$link" doctor || true
-if command -v rex >/dev/null 2>&1; then rex config reload >/dev/null 2>&1 || true; fi
+reload

@@ -1,6 +1,6 @@
 #!/bin/bash
 umask 077
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.house/bin:$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 source_file=${BASH_SOURCE[0]}
 while [ -L "$source_file" ]; do
@@ -98,8 +98,8 @@ detached() { exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' "$@"
 
 prepare() {
   local name=$1 id=$2 out key socket
-  out=$(cd "$ROOT/house" && COPYFILE_DISABLE=1 tar -cf - setup.sh gate.py terminal.py -C "$STATE" id_ed25519.pub | gzip |
-    "$HOUSE" exec "$id" --private -- bash -c 'd=$HOME/.config/rex-house; mkdir -p "$d" && tar -xzf - -C "$d" && exec bash "$d/setup.sh"' 2>"$STATE/prepare.log")
+  out=$(cd "$ROOT/house" && COPYFILE_DISABLE=1 tar --format=ustar -cf - setup.sh gate.py terminal.py -C "$STATE" id_ed25519.pub | gzip |
+    "$HOUSE" exec "$id" --private -- bash -c 'd=$HOME/.config/rex-house; mkdir -p "$d" && tar --warning=no-unknown-keyword -xzf - -C "$d" && exec bash "$d/setup.sh"' 2>"$STATE/prepare.log")
   key=$(printf '%s\n' "$out" | sed -n 's/^key //p')
   socket=$(printf '%s\n' "$out" | sed -n 's/^socket //p')
   if [ -z "$key" ] || [ -z "$socket" ]; then
@@ -498,6 +498,7 @@ cmd_delete() {
 cmd_connect() {
   local name=${1%".$SUFFIX"} id idle rc
   known "$name" || die "no session named $name. See: rex-house list"
+  command -v "$HOUSE" >/dev/null 2>&1 || { say "the house command is missing. Run: rex-house doctor" 2>&1 | tee "$STATE/connect.log" >&2; exit 1; }
   [ ! -f "$STATE/sessions/$name.resting" ] || die "$name is asleep. Wake it: rex-house open $name"
   id=$(field "$name" house)
   idle=$(field "$name" idle)
@@ -519,15 +520,17 @@ cmd_connect() {
 }
 
 wait_for_wake() {
-  local name=$1 began
+  local name=$1 began typed=""
   while [ -f "$STATE/sessions/$name.resting" ]; do
     began=$SECONDS
     if read -r -t 2 _; then
+      typed=yes
       "$SELF" open "$name" --no-tab >/dev/null || printf 'Press Enter to try again.'
     elif [ "$SECONDS" = "$began" ]; then
       exit 0
     fi
   done
+  [ -n "$typed" ] || printf '\r\n'
 }
 
 cmd_shell() {
@@ -557,7 +560,11 @@ cmd_shell() {
       read -r _ || exit 1
       quick=0
     fi
-    printf '\r\n\033[2mThe connection to %s ended. Connecting again…\033[0m\r\n' "$name"
+    if [ "$quick" -gt 1 ]; then
+      printf '\r\n\033[2m%s cannot be reached: %s. Trying again…\033[0m\r\n' "$name" "$(why "$STATE/connect.log")"
+    else
+      printf '\r\n\033[2mThe connection to %s ended. Connecting again…\033[0m\r\n' "$name"
+    fi
     sleep 2
   done
 }
@@ -595,12 +602,15 @@ cmd_environments() {
 
 cmd_doctor() {
   local bad=0 c text
+  [ -n "${REX_HOUSE_AS_REX:-}" ] || exec env -i REX_HOUSE_AS_REX=1 HOME="$HOME" USER="${USER:-}" TERM="${TERM:-dumb}" REX_HOUSE_HOME="$STATE" \
+    ${TMPDIR:+TMPDIR="$TMPDIR"} ${XDG_RUNTIME_DIR:+XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"} PATH=/usr/bin:/bin:/usr/sbin:/sbin "$SELF" doctor
   row() { printf '%-8s %s\n' "$1" "$2"; }
   for c in jq ssh ssh-keygen perl tar gzip; do
     if command -v "$c" >/dev/null 2>&1; then row ok "$c"; else row missing "$c"; bad=1; fi
   done
   if ! command -v "$HOUSE" >/dev/null 2>&1; then
-    row missing "house. Install it: curl -fsSL https://house.dev/install | sh"
+    row missing "house, where Rex looks for it. Install it: curl -fsSL https://house.dev/install | sh"
+    row "" "If you have it already, put HOUSE=/its/full/path in $STATE/config"
     bad=1
   elif text=$("$HOUSE" status --json 2>/dev/null) && [ "$(printf '%s' "$text" | jq -r .signed_in)" = true ]; then
     row ok "house, signed in as $(printf '%s' "$text" | jq -r '.email // .account.email // "you"')"
